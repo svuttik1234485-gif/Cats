@@ -18,8 +18,8 @@ nav{display:flex;gap:6px}
 .view{position:relative}
 video,.shot{width:100%;aspect-ratio:3/4;object-fit:cover;border-radius:40px 40px 16px 16px;background:#000}
 .say{min-height:3em;text-align:center;font:600 17px Unbounded,sans-serif}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-.grid img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:50% 50% 16px 16px}
+.post{margin:16px 0;padding:10px;border:1px solid var(--line);border-radius:20px;background:var(--card);overflow-wrap:anywhere}
+.post img{width:100%;border-radius:14px}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -36,14 +36,15 @@ video,.shot{width:100%;aspect-ratio:3/4;object-fit:cover;border-radius:40px 40px
 </section>
 
 <section id="app" hidden>
-  <nav><button data-tab="scan">Камера</button><button data-tab="mine">Мои коты</button><button data-tab="others">Чужие</button></nav>
+  <nav><button data-tab="scan">Камера</button><button data-tab="mine">Мои коты</button><button data-tab="others">Лента</button></nav>
 
   <div id="scan">
     <video id="video" autoplay playsinline muted></video>
     <p class="say" id="say" role="status"></p>
-    <p id="dbg" style="font-size:12px;text-align:center">Версия 4</p>
+    <p id="dbg" style="font-size:12px;text-align:center">Версия 5</p>
     <button id="pick">Загрузить своё фото</button>
     <input id="file" type="file" accept="image/*" hidden>
+    <div id="ask" hidden><button class="main" id="yes">Да, это он</button><button id="no">Нет, другой кот</button></div>
     <button id="angle" hidden>Запомнить этот ракурс</button>
   </div>
 
@@ -55,7 +56,7 @@ video,.shot{width:100%;aspect-ratio:3/4;object-fit:cover;border-radius:40px 40px
     <button id="cancel">Не добавлять</button>
   </div>
 
-  <div id="list" hidden><p id="listMsg"></p><div class="grid" id="grid"></div></div>
+  <div id="list" hidden><p id="listMsg"></p><div id="grid"></div></div>
   <button id="logout">Выйти</button>
 </section>
 
@@ -68,7 +69,8 @@ video,.shot{width:100%;aspect-ratio:3/4;object-fit:cover;border-radius:40px 40px
 // ВСТАВЬТЕ СВОИ ДАННЫЕ ИЗ SUPABASE
 const SUPABASE_URL = 'https://ietxjtmaquwsewigtqnh.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_B3deCUd9ispoEqplMfG2Ug_yBhYVCIm';
-const THRESHOLD = 0.75; // выше — строже узнаёт котов
+const THRESHOLD = 0.7; // выше этого узнаёт уверенно
+const MAYBE = 0.45; // между ними переспрашивает
 
 const $ = id => document.getElementById(id);
 let db, user, cats = [], detector, net, current, found, unknown = 0, mode = 'off', pause = 0;
@@ -167,7 +169,7 @@ async function look(upload) {
   const seen = await detector.detect(frame, 20, 0.3);
   const hit = seen.find(p => p.class === 'cat') || await closeUp(frame);
   if (mode !== 'scan' || (!upload && Date.now() < pause)) return;
-  $('dbg').textContent = `Версия 4 · ${tf.getBackend()} · вижу: ` +
+  $('dbg').textContent = `Версия 5 · ${tf.getBackend()} · вижу: ` +
     (seen.slice(0, 3).map(p => `${p.class} ${Math.round(p.score * 100)}%`).join(', ') || 'ничего');
   $('angle').hidden = true;
   if (!hit) {
@@ -186,7 +188,13 @@ async function look(upload) {
     const s = similarity(print, p);
     if (s > score) { best = cat; score = s; }
   }
-  if (score < THRESHOLD) return openNaming(); // новый кот: сразу фото и имя
+  if (score < MAYBE) return openNaming(); // новый кот: сразу фото и имя
+  if (score < THRESHOLD) { // похож, но не уверен: спрашиваем и учимся на ответе
+    found = best;
+    pause = Infinity;
+    $('say').textContent = `Это ${best.name}?`;
+    return $('ask').hidden = false;
+  }
   if (found !== best) $('say').textContent = PHRASES[Math.floor(Math.random() * PHRASES.length)].replace('{n}', () => best.name);
   found = best;
   $('angle').hidden = best.prints.length >= 6;
@@ -214,7 +222,7 @@ $('file').onchange = async e => {
     found = null;
     await look(toCanvas(img, img.width, img.height));
   } catch (err) { $('say').textContent = 'Не открылось фото: ' + err.message; }
-  pause = Date.now() + 5000;
+  if ($('ask').hidden) pause = Date.now() + 5000;
 };
 $('cancel').onclick = () => { pause = Date.now() + 4000; show('scan'); };
 
@@ -234,10 +242,18 @@ $('save').onclick = async () => {
   $('say').textContent = name + ' теперь в коллекции!';
 };
 
+$('yes').onclick = async () => {
+  $('ask').hidden = true;
+  await $('angle').onclick();
+  $('say').textContent = `Ооо, это ${found.name}! Теперь запомню лучше.`;
+  pause = Date.now() + 5000;
+};
+$('no').onclick = () => { $('ask').hidden = true; pause = 0; openNaming(); };
+
 $('angle').onclick = async () => {
   const cat = found;
   if (!cat || !current) return;
-  const prints = [...cat.prints, current.print];
+  const prints = [...cat.prints, current.print].slice(-8);
   const { error } = await db.from('cats').update({ prints }).eq('id', cat.id);
   if (!error) cat.prints = prints;
   $('say').textContent = error ? 'Не сохранилось.' : 'Запомнил!';
@@ -247,6 +263,7 @@ document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => show(b.da
 
 async function show(tab) {
   mode = tab;
+  if (!$('ask').hidden) { $('ask').hidden = true; pause = 0; }
   unknown = 0;
   $('scan').hidden = tab !== 'scan';
   $('naming').hidden = true;
@@ -254,18 +271,72 @@ async function show(tab) {
   if (tab === 'scan') return;
   $('grid').replaceChildren();
   $('listMsg').textContent = 'Загружаю…';
-  const q = db.from('cats').select('name,photo,owner_name').order('created_at', { ascending: false }).limit(100);
+  const q = db.from('cats').select('id,name,photo,owner_name,likes(user_id),comments(id,author,text,user_id,created_at)')
+    .order('created_at', { ascending: false }).limit(30);
   const { data, error } = await (tab === 'mine' ? q.eq('owner', user.id) : q.neq('owner', user.id));
   if (mode !== tab) return;
-  $('listMsg').textContent = error ? 'Не загрузилось: ' + error.message : data.length ? '' : 'Пока пусто. Найдите первого кота через камеру.';
-  (data || []).forEach(cat => {
-    const fig = document.createElement('div'), img = new Image(), text = document.createElement('p');
-    img.src = cat.photo;
-    img.alt = cat.name;
-    text.textContent = tab === 'mine' ? cat.name : `${cat.name}, у ${cat.owner_name}`;
-    fig.append(img, text);
-    $('grid').append(fig);
+  $('listMsg').textContent = error ? 'Не загрузилось: ' + error.message : data.length ? '' : 'Пока пусто.';
+  $('grid').replaceChildren(...(data || []).map(cat => post(cat, tab === 'mine')));
+}
+
+const el = (tag, text = '', onclick) => Object.assign(document.createElement(tag), { textContent: text, onclick });
+
+function post(cat, mine) {
+  const box = el('div'), img = el('img'), list = el('div'), input = el('input');
+  box.className = 'post';
+  img.src = cat.photo;
+  img.alt = cat.name;
+  input.placeholder = 'Комментарий';
+  input.maxLength = 300;
+  const failed = error => error && alert('Не получилось: ' + error.message);
+
+  const like = el('button', '', async () => {
+    const i = cat.likes.findIndex(l => l.user_id === user.id);
+    like.disabled = true;
+    const { error } = i < 0 ? await db.from('likes').insert({ cat_id: cat.id })
+      : await db.from('likes').delete().match({ cat_id: cat.id, user_id: user.id });
+    like.disabled = false;
+    if (failed(error)) return;
+    i < 0 ? cat.likes.push({ user_id: user.id }) : cat.likes.splice(i, 1);
+    paint();
   });
+  const paint = () => like.textContent = `${cat.likes.some(l => l.user_id === user.id) ? '❤️' : '🤍'} ${cat.likes.length}`;
+
+  const add = c => {
+    const row = el('p', `${c.author}: ${c.text} `);
+    if (mine || c.user_id === user.id) {
+      const x = el('button', 'Удалить комментарий', async () => {
+        const { error } = await db.from('comments').delete().eq('id', c.id);
+        if (!failed(error)) row.remove();
+      });
+      row.append(x);
+    }
+    list.append(row);
+  };
+
+  const send = el('button', 'Отправить', async () => {
+    const text = input.value.trim();
+    if (!text) return;
+    send.disabled = true;
+    const { data, error } = await db.from('comments')
+      .insert({ cat_id: cat.id, author: user.user_metadata.nick || 'Аноним', text }).select().single();
+    send.disabled = false;
+    if (failed(error)) return;
+    add(data);
+    input.value = '';
+  });
+
+  paint();
+  cat.comments.sort((a, b) => a.created_at.localeCompare(b.created_at)).forEach(add);
+  box.append(img, el('h3', mine ? cat.name : `${cat.name}, у ${cat.owner_name}`), like, list, input, send);
+  if (mine) box.append(el('button', 'Удалить кота', async () => {
+    if (!confirm(`Удалить кота ${cat.name}?`)) return;
+    const { error } = await db.from('cats').delete().eq('id', cat.id);
+    if (failed(error)) return;
+    cats = cats.filter(c => c.id !== cat.id);
+    box.remove();
+  }));
+  return box;
 }
 
 if (SUPABASE_URL.includes('ВАШ')) {
