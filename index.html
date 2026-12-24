@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Котоколлекция</title>
+<link href="https://fonts.googleapis.com/css2?family=Onest:wght@400;600&family=Unbounded:wght@600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light;--bg:#f5f7f6;--ink:#17201d;--card:#fff;--line:#d5ddda;--eye:#c8e636}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#121a18;--ink:#eaf1ee;--card:#1b2522;--line:#32403b}}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:480px;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.45 Onest,sans-serif}
+h1{font:600 22px Unbounded,sans-serif}
+input,button{width:100%;font:inherit;padding:12px;margin:5px 0;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
+button{cursor:pointer;font-weight:600}
+.main{background:var(--eye);color:#17201d;border:0}
+nav{display:flex;gap:6px}
+.view{position:relative}
+video,.shot{width:100%;aspect-ratio:3/4;object-fit:cover;border-radius:40px 40px 16px 16px;background:#000}
+.say{min-height:3em;text-align:center;font:600 17px Unbounded,sans-serif}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.grid img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:50% 50% 16px 16px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1>Котоколлекция</h1>
+
+<section id="auth">
+  <input id="nick" placeholder="Ник (только для регистрации)" maxlength="20">
+  <input id="email" type="email" placeholder="Почта">
+  <input id="pass" type="password" placeholder="Пароль, от 6 символов">
+  <button class="main" id="login">Войти</button>
+  <button id="signup">Зарегистрироваться</button>
+  <p id="authMsg" role="status"></p>
+</section>
+
+<section id="app" hidden>
+  <nav><button data-tab="scan">Камера</button><button data-tab="mine">Мои коты</button><button data-tab="others">Чужие</button></nav>
+
+  <div id="scan">
+    <video id="video" autoplay playsinline muted></video>
+    <p class="say" id="say" role="status"></p>
+    <button id="again" hidden>Это другой кот</button>
+    <button id="angle" hidden>Запомнить этот ракурс</button>
+  </div>
+
+  <div id="naming" hidden>
+    <h1>Новый кот! Как назовём?</h1>
+    <img class="shot" id="shot" alt="Фото найденного кота">
+    <input id="catName" placeholder="Имя кота" maxlength="30">
+    <button class="main" id="save">Добавить в коллекцию</button>
+    <button id="cancel">Не добавлять</button>
+  </div>
+
+  <div id="list" hidden><p id="listMsg"></p><div class="grid" id="grid"></div></div>
+  <button id="logout">Выйти</button>
+</section>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1"></script>
+<script>
+// ВСТАВЬТЕ СВОИ ДАННЫЕ ИЗ SUPABASE
+const SUPABASE_URL = 'https://ietxjtmaquwsewigtqnh.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_B3deCUd9ispoEqplMfG2Ug_yBhYVCIm';
+const THRESHOLD = 0.75; // выше — строже узнаёт котов
+
+const $ = id => document.getElementById(id);
+let db, user, cats = [], detector, net, current, found, unknown = 0, mode = 'off';
+
+const PHRASES = ['Ооо, это {n}!', 'Какие люди! {n}, привет!', 'Узнаю эти усы. Это {n}!', '{n}! Давно не виделись.', 'Мяу! Перед вами {n}.'];
+
+const similarity = (a, b) => {
+  let dot = 0, x = 0, y = 0;
+  a.forEach((v, i) => { dot += v * b[i]; x += v * v; y += b[i] * b[i]; });
+  return dot / Math.sqrt(x * y);
+};
+
+$('login').onclick = () => auth(false);
+$('signup').onclick = () => auth(true);
+$('logout').onclick = async () => { await db.auth.signOut(); location.reload(); };
+
+async function auth(isNew) {
+  const email = $('email').value.trim(), password = $('pass').value, nick = $('nick').value.trim();
+  if (isNew && !nick) return $('authMsg').textContent = 'Придумайте ник.';
+  const { data, error } = isNew
+    ? await db.auth.signUp({ email, password, options: { data: { nick } } })
+    : await db.auth.signInWithPassword({ email, password });
+  if (error) return $('authMsg').textContent = 'Не получилось: ' + error.message;
+  if (!data.session) return $('authMsg').textContent = 'Подтвердите почту по ссылке из письма и войдите.';
+  start(data.session.user);
+}
+
+async function start(u) {
+  user = u;
+  $('auth').hidden = true;
+  $('app').hidden = false;
+  show('scan');
+  try {
+    $('say').textContent = 'Открываю камеру…';
+    $('video').srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+    $('say').textContent = 'Учусь видеть котов…';
+    [detector, net] = await Promise.all([cocoSsd.load(), mobilenet.load({ version: 2, alpha: 1 })]);
+    await loadMine();
+    loop();
+  } catch (e) {
+    $('say').textContent = 'Не запустилось: ' + e.message + '. Разрешите камеру и обновите страницу.';
+  }
+}
+
+async function loadMine() {
+  const { data, error } = await db.from('cats').select('*').eq('owner', user.id).order('created_at');
+  if (error) throw error;
+  cats = data;
+}
+
+async function loop() {
+  try {
+    if (mode === 'scan' && $('video').videoWidth) await look();
+  } catch (e) { $('say').textContent = 'Ошибка: ' + e.message; }
+  setTimeout(loop, 800);
+}
+
+async function look() {
+  const v = $('video');
+  const hit = (await detector.detect(v)).find(p => p.class === 'cat' && p.score > 0.6);
+  if (mode !== 'scan') return;
+  $('again').hidden = $('angle').hidden = !hit;
+  if (!hit) { current = found = null; unknown = 0; return $('say').textContent = 'Наведите камеру на кошачью мордочку'; }
+
+  // вырезаем кота из кадра
+  const [x, y, w, h] = hit.bbox;
+  const size = Math.min(Math.max(w, h), v.videoWidth, v.videoHeight);
+  const left = Math.max(0, Math.min(x + w / 2 - size / 2, v.videoWidth - size));
+  const top = Math.max(0, Math.min(y + h / 2 - size / 2, v.videoHeight - size));
+  const c = document.createElement('canvas');
+  c.width = c.height = 320;
+  c.getContext('2d').drawImage(v, left, top, size, size, 0, 0, 320, 320);
+  const t = net.infer(c, true);
+  const print = Array.from(await t.data(), n => +n.toFixed(4));
+  t.dispose();
+  current = { photo: c.toDataURL('image/jpeg', 0.8), print };
+
+  let best = null, score = 0;
+  for (const cat of cats) for (const p of cat.prints) {
+    const s = similarity(print, p);
+    if (s > score) { best = cat; score = s; }
+  }
+  if (score >= THRESHOLD) {
+    unknown = 0;
+    if (found !== best) $('say').textContent = PHRASES[Math.floor(Math.random() * PHRASES.length)].replace('{n}', () => best.name);
+    found = best;
+    $('angle').hidden = best.prints.length >= 6;
+  } else {
+    found = null;
+    $('angle').hidden = true;
+    $('say').textContent = 'Вижу кота! Присматриваюсь…';
+    if (++unknown >= 3) openNaming();
+  }
+}
+
+function openNaming() {
+  if (!current) return;
+  mode = 'naming';
+  unknown = 0;
+  $('shot').src = current.photo;
+  $('catName').value = '';
+  $('scan').hidden = true;
+  $('naming').hidden = false;
+}
+$('again').onclick = openNaming;
+$('cancel').onclick = () => show('scan');
+
+$('save').onclick = async () => {
+  const name = $('catName').value.trim();
+  if (!name) return $('catName').focus();
+  $('save').disabled = true;
+  const { data, error } = await db.from('cats')
+    .insert({ name, owner_name: user.user_metadata.nick || 'Аноним', photo: current.photo, prints: [current.print] })
+    .select().single();
+  $('save').disabled = false;
+  if (error) return alert('Не сохранилось: ' + error.message);
+  cats.push(data);
+  found = data;
+  show('scan');
+  $('say').textContent = name + ' теперь в коллекции!';
+};
+
+$('angle').onclick = async () => {
+  const cat = found;
+  if (!cat || !current) return;
+  const prints = [...cat.prints, current.print];
+  const { error } = await db.from('cats').update({ prints }).eq('id', cat.id);
+  if (!error) cat.prints = prints;
+  $('say').textContent = error ? 'Не сохранилось.' : 'Запомнил!';
+};
+
+document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => show(b.dataset.tab));
+
+async function show(tab) {
+  mode = tab;
+  unknown = 0;
+  $('scan').hidden = tab !== 'scan';
+  $('naming').hidden = true;
+  $('list').hidden = tab === 'scan';
+  if (tab === 'scan') return;
+  $('grid').replaceChildren();
+  $('listMsg').textContent = 'Загружаю…';
+  const q = db.from('cats').select('name,photo,owner_name').order('created_at', { ascending: false }).limit(100);
+  const { data, error } = await (tab === 'mine' ? q.eq('owner', user.id) : q.neq('owner', user.id));
+  if (mode !== tab) return;
+  $('listMsg').textContent = error ? 'Не загрузилось: ' + error.message : data.length ? '' : 'Пока пусто. Найдите первого кота через камеру.';
+  (data || []).forEach(cat => {
+    const fig = document.createElement('div'), img = new Image(), text = document.createElement('p');
+    img.src = cat.photo;
+    img.alt = cat.name;
+    text.textContent = tab === 'mine' ? cat.name : `${cat.name}, у ${cat.owner_name}`;
+    fig.append(img, text);
+    $('grid').append(fig);
+  });
+}
+
+if (SUPABASE_URL.includes('ВАШ')) {
+  $('authMsg').textContent = 'Сначала вставьте адрес и ключ Supabase в index.html.';
+  $('login').disabled = $('signup').disabled = true;
+} else {
+  db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+  db.auth.getSession().then(({ data }) => data.session && start(data.session.user));
+}
+</script>
+</body>
+</html>
