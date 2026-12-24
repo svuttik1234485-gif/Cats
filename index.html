@@ -41,6 +41,7 @@ video,.shot{width:100%;aspect-ratio:3/4;object-fit:cover;border-radius:40px 40px
   <div id="scan">
     <video id="video" autoplay playsinline muted></video>
     <p class="say" id="say" role="status"></p>
+    <p id="dbg" style="font-size:12px;text-align:center">Версия 3</p>
     <button id="again" hidden>Это другой кот</button>
     <button id="angle" hidden>Запомнить этот ракурс</button>
   </div>
@@ -129,15 +130,20 @@ async function closeUp(v) {
   const c = document.createElement('canvas');
   c.width = c.height = 224;
   c.getContext('2d').drawImage(v, bbox[0], bbox[1], side, side, 0, 0, 224, 224);
-  const score = (await net.classify(c, 5))
+  const top = await net.classify(c, 5);
+  $('dbg').textContent += ` · крупно: ${top[0].className.split(',')[0]} ${Math.round(top[0].probability * 100)}%`;
+  const score = top
     .filter(r => /tabby|(tiger|persian|siamese|egyptian) cat/i.test(r.className))
     .reduce((sum, r) => sum + r.probability, 0);
-  return score > 0.2 ? { bbox } : null;
+  return score > 0.1 ? { bbox } : null;
 }
 
 async function look() {
   const v = $('video');
-  let hit = (await detector.detect(v, 20, 0.25)).find(p => p.class === 'cat');
+  const seen = await detector.detect(v, 20, 0.1);
+  let hit = seen.find(p => p.class === 'cat');
+  $('dbg').textContent = `Версия 3 · ${tf.getBackend()} · ${v.videoWidth}×${v.videoHeight} · вижу: ` +
+    (seen.slice(0, 3).map(p => `${p.class} ${Math.round(p.score * 100)}%`).join(', ') || 'ничего');
   if (!hit) hit = await closeUp(v); // крупную мордочку часто видит только вторая модель
   if (mode !== 'scan') return;
   $('again').hidden = $('angle').hidden = !hit;
