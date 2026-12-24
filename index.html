@@ -102,7 +102,7 @@ async function start(u) {
     $('say').textContent = 'Открываю камеру…';
     $('video').srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
     $('say').textContent = 'Учусь видеть котов…';
-    [detector, net] = await Promise.all([cocoSsd.load(), mobilenet.load({ version: 2, alpha: 1 })]);
+    [detector, net] = await Promise.all([cocoSsd.load({ base: 'mobilenet_v2' }), mobilenet.load({ version: 2, alpha: 1 })]);
     await loadMine();
     loop();
   } catch (e) {
@@ -123,9 +123,22 @@ async function loop() {
   setTimeout(loop, 800);
 }
 
+async function closeUp(v) {
+  const side = Math.min(v.videoWidth, v.videoHeight);
+  const bbox = [(v.videoWidth - side) / 2, (v.videoHeight - side) / 2, side, side];
+  const c = document.createElement('canvas');
+  c.width = c.height = 224;
+  c.getContext('2d').drawImage(v, bbox[0], bbox[1], side, side, 0, 0, 224, 224);
+  const score = (await net.classify(c, 5))
+    .filter(r => /tabby|(tiger|persian|siamese|egyptian) cat/i.test(r.className))
+    .reduce((sum, r) => sum + r.probability, 0);
+  return score > 0.2 ? { bbox } : null;
+}
+
 async function look() {
   const v = $('video');
-  const hit = (await detector.detect(v)).find(p => p.class === 'cat' && p.score > 0.6);
+  let hit = (await detector.detect(v, 20, 0.25)).find(p => p.class === 'cat');
+  if (!hit) hit = await closeUp(v); // крупную мордочку часто видит только вторая модель
   if (mode !== 'scan') return;
   $('again').hidden = $('angle').hidden = !hit;
   if (!hit) { current = found = null; unknown = 0; return $('say').textContent = 'Наведите камеру на кошачью мордочку'; }
