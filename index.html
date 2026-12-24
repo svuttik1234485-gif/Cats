@@ -41,8 +41,9 @@ video,.shot{width:100%;aspect-ratio:3/4;object-fit:cover;border-radius:40px 40px
   <div id="scan">
     <video id="video" autoplay playsinline muted></video>
     <p class="say" id="say" role="status"></p>
-    <p id="dbg" style="font-size:12px;text-align:center">Версия 3</p>
-    <button id="again" hidden>Это другой кот</button>
+    <p id="dbg" style="font-size:12px;text-align:center">Версия 4</p>
+    <button id="pick">Загрузить своё фото</button>
+    <input id="file" type="file" accept="image/*" hidden>
     <button id="angle" hidden>Запомнить этот ракурс</button>
   </div>
 
@@ -60,6 +61,7 @@ video,.shot{width:100%;aspect-ratio:3/4;object-fit:cover;border-radius:40px 40px
 
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-wasm@4.22.0/dist/tf-backend-wasm.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3"></script>
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1"></script>
 <script>
@@ -69,7 +71,7 @@ const SUPABASE_KEY = 'sb_publishable_B3deCUd9ispoEqplMfG2Ug_yBhYVCIm';
 const THRESHOLD = 0.75; // выше — строже узнаёт котов
 
 const $ = id => document.getElementById(id);
-let db, user, cats = [], detector, net, current, found, unknown = 0, mode = 'off';
+let db, user, cats = [], detector, net, current, found, unknown = 0, mode = 'off', pause = 0;
 
 const PHRASES = ['Ооо, это {n}!', 'Какие люди! {n}, привет!', 'Узнаю эти усы. Это {n}!', '{n}! Давно не виделись.', 'Мяу! Перед вами {n}.'];
 
@@ -100,14 +102,20 @@ async function start(u) {
   $('app').hidden = false;
   show('scan');
   try {
-    $('say').textContent = 'Открываю камеру…';
-    $('video').srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
     $('say').textContent = 'Учусь видеть котов…';
+    tf.wasm.setWasmPaths('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-wasm@4.22.0/dist/');
+    await tf.setBackend('wasm');
+    await tf.ready();
     [detector, net] = await Promise.all([cocoSsd.load({ base: 'mobilenet_v2' }), mobilenet.load({ version: 2, alpha: 1 })]);
     await loadMine();
     loop();
   } catch (e) {
-    $('say').textContent = 'Не запустилось: ' + e.message + '. Разрешите камеру и обновите страницу.';
+    return $('say').textContent = 'Не запустилось: ' + e.message;
+  }
+  try {
+    $('video').srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+  } catch (e) {
+    $('say').textContent = 'Камера недоступна, но можно загрузить фото.';
   }
 }
 
@@ -119,44 +127,55 @@ async function loadMine() {
 
 async function loop() {
   try {
-    if (mode === 'scan' && $('video').videoWidth) await look();
+    if (mode === 'scan' && Date.now() > pause && $('video').videoWidth) await look();
   } catch (e) { $('say').textContent = 'Ошибка: ' + e.message; }
   setTimeout(loop, 800);
 }
 
-async function closeUp(v) {
-  const side = Math.min(v.videoWidth, v.videoHeight);
-  const bbox = [(v.videoWidth - side) / 2, (v.videoHeight - side) / 2, side, side];
+function toCanvas(source, w, h) {
+  const k = Math.min(1, 800 / Math.max(w, h));
   const c = document.createElement('canvas');
-  c.width = c.height = 224;
-  c.getContext('2d').drawImage(v, bbox[0], bbox[1], side, side, 0, 0, 224, 224);
-  const top = await net.classify(c, 5);
-  $('dbg').textContent += ` · крупно: ${top[0].className.split(',')[0]} ${Math.round(top[0].probability * 100)}%`;
-  const score = top
-    .filter(r => /tabby|(tiger|persian|siamese|egyptian) cat/i.test(r.className))
-    .reduce((sum, r) => sum + r.probability, 0);
-  return score > 0.1 ? { bbox } : null;
+  c.width = Math.round(w * k);
+  c.height = Math.round(h * k);
+  c.getContext('2d').drawImage(source, 0, 0, c.width, c.height);
+  return c;
 }
 
-async function look() {
-  const v = $('video');
-  const seen = await detector.detect(v, 20, 0.1);
-  let hit = seen.find(p => p.class === 'cat');
-  $('dbg').textContent = `Версия 3 · ${tf.getBackend()} · ${v.videoWidth}×${v.videoHeight} · вижу: ` +
-    (seen.slice(0, 3).map(p => `${p.class} ${Math.round(p.score * 100)}%`).join(', ') || 'ничего');
-  if (!hit) hit = await closeUp(v); // крупную мордочку часто видит только вторая модель
-  if (mode !== 'scan') return;
-  $('again').hidden = $('angle').hidden = !hit;
-  if (!hit) { current = found = null; unknown = 0; return $('say').textContent = 'Наведите камеру на кошачью мордочку'; }
-
-  // вырезаем кота из кадра
-  const [x, y, w, h] = hit.bbox;
-  const size = Math.min(Math.max(w, h), v.videoWidth, v.videoHeight);
-  const left = Math.max(0, Math.min(x + w / 2 - size / 2, v.videoWidth - size));
-  const top = Math.max(0, Math.min(y + h / 2 - size / 2, v.videoHeight - size));
+function crop(frame, [x, y, w, h], out) {
+  const size = Math.min(Math.max(w, h), frame.width, frame.height);
+  const left = Math.max(0, Math.min(x + w / 2 - size / 2, frame.width - size));
+  const top = Math.max(0, Math.min(y + h / 2 - size / 2, frame.height - size));
   const c = document.createElement('canvas');
-  c.width = c.height = 320;
-  c.getContext('2d').drawImage(v, left, top, size, size, 0, 0, 320, 320);
+  c.width = c.height = out;
+  c.getContext('2d').drawImage(frame, left, top, size, size, 0, 0, out, out);
+  return c;
+}
+
+// крупную мордочку проверяет вторая модель
+async function closeUp(frame) {
+  const side = Math.min(frame.width, frame.height);
+  const bbox = [(frame.width - side) / 2, (frame.height - side) / 2, side, side];
+  const top = await net.classify(crop(frame, bbox, 224), 5);
+  const score = top.filter(r => /tabby|(tiger|persian|siamese|egyptian) cat/i.test(r.className))
+    .reduce((sum, r) => sum + r.probability, 0);
+  return score > 0.25 ? { bbox } : null;
+}
+
+async function look(upload) {
+  const v = $('video');
+  const frame = upload || toCanvas(v, v.videoWidth, v.videoHeight);
+  const seen = await detector.detect(frame, 20, 0.3);
+  const hit = seen.find(p => p.class === 'cat') || await closeUp(frame);
+  if (mode !== 'scan' || (!upload && Date.now() < pause)) return;
+  $('dbg').textContent = `Версия 4 · ${tf.getBackend()} · вижу: ` +
+    (seen.slice(0, 3).map(p => `${p.class} ${Math.round(p.score * 100)}%`).join(', ') || 'ничего');
+  $('angle').hidden = true;
+  if (!hit) {
+    current = found = null;
+    return $('say').textContent = upload ? 'На этом фото кота не нашлось.' : 'Наведите камеру на кошачью мордочку';
+  }
+
+  const c = crop(frame, hit.bbox, 320);
   const t = net.infer(c, true);
   const print = Array.from(await t.data(), n => +n.toFixed(4));
   t.dispose();
@@ -167,17 +186,10 @@ async function look() {
     const s = similarity(print, p);
     if (s > score) { best = cat; score = s; }
   }
-  if (score >= THRESHOLD) {
-    unknown = 0;
-    if (found !== best) $('say').textContent = PHRASES[Math.floor(Math.random() * PHRASES.length)].replace('{n}', () => best.name);
-    found = best;
-    $('angle').hidden = best.prints.length >= 6;
-  } else {
-    found = null;
-    $('angle').hidden = true;
-    $('say').textContent = 'Вижу кота! Присматриваюсь…';
-    if (++unknown >= 3) openNaming();
-  }
+  if (score < THRESHOLD) return openNaming(); // новый кот: сразу фото и имя
+  if (found !== best) $('say').textContent = PHRASES[Math.floor(Math.random() * PHRASES.length)].replace('{n}', () => best.name);
+  found = best;
+  $('angle').hidden = best.prints.length >= 6;
 }
 
 function openNaming() {
@@ -189,8 +201,22 @@ function openNaming() {
   $('scan').hidden = true;
   $('naming').hidden = false;
 }
-$('again').onclick = openNaming;
-$('cancel').onclick = () => show('scan');
+$('pick').onclick = () => $('file').click();
+$('file').onchange = async e => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  if (!detector || !net) return $('say').textContent = 'Подождите, я ещё загружаюсь.';
+  pause = Infinity;
+  try {
+    $('say').textContent = 'Смотрю фото…';
+    const img = await createImageBitmap(file);
+    found = null;
+    await look(toCanvas(img, img.width, img.height));
+  } catch (err) { $('say').textContent = 'Не открылось фото: ' + err.message; }
+  pause = Date.now() + 5000;
+};
+$('cancel').onclick = () => { pause = Date.now() + 4000; show('scan'); };
 
 $('save').onclick = async () => {
   const name = $('catName').value.trim();
@@ -202,6 +228,7 @@ $('save').onclick = async () => {
   $('save').disabled = false;
   if (error) return alert('Не сохранилось: ' + error.message);
   cats.push(data);
+  pause = Date.now() + 5000;
   found = data;
   show('scan');
   $('say').textContent = name + ' теперь в коллекции!';
